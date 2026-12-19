@@ -7,6 +7,7 @@ import smtplib
 from email.message import EmailMessage
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 import httpx
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -21,11 +22,12 @@ BASE_URL = os.getenv("BASE_URL", "http://127.0.0.1:8000")
 DB_FILE = "breachalert.db"
 CACHE_HOURS = 24
 SMTP_HOST = os.getenv("SMTP_HOST")
-SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
+SMTP_PORT = int(os.getenv("SMTP_PORT", "465"))
 SMTP_USER = os.getenv("SMTP_USER")
 SMTP_PASSWORD = os.getenv("SMTP_PASSWORD")
 MAIL_FROM = os.getenv("MAIL_FROM", SMTP_USER)
 HIBP_DELAY_SECONDS = 1.6  # pause between real API calls (rate limit)
+XON_DELAY_SECONDS = 1.2   # XposedOrNot free API allows about 1 request per second
 
 SAMPLE_BREACHES = [
     {"Name": "ExampleSite", "BreachDate": "2019-05-01",
@@ -60,51 +62,57 @@ def init_db():
 
 init_db()
 
-FREE_LIMIT = 1
-FAMILY_LIMIT = 5
-PLAN = os.getenv("PLAN", "free")
 
-
-def check_email_limit(email):
-    limit = FAMILY_LIMIT if PLAN == "family" else FREE_LIMIT
-    with get_db() as conn:
-        known = conn.execute(
-            "SELECT 1 FROM monitored_emails WHERE email = ?", (email,)
-        ).fetchone()
-        total = conn.execute("SELECT COUNT(*) FROM monitored_emails").fetchone()[0]
-    if not known and total >= limit:
-        raise HTTPException(
-            status_code=403,
-            detail=f"Plan limit reached: the {PLAN} plan allows {limit} email(s).",
-        )
 class EmailIn(BaseModel):
     email: str
 
 
+def send_email(to, subject, body):
+    """Send a real email if SMTP settings exist; otherwise print it in the terminal."""
+    host = os.getenv("SMTP_HOST")
+    user = os.getenv("SMTP_USER")
+    password = os.getenv("SMTP_PASSWORD")
+    port = int(os.getenv("SMTP_PORT", "465"))
+    if not (host and user and password):
+        print(f"\n[EMAIL to {to}] {subject}\n{body}\n")
+        return False
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = os.getenv("MAIL_FROM") or user
+    msg["To"] = to
+    msg.set_content(body)
+    if port == 465:
+        with smtplib.SMTP_SSL(host, port, timeout=20) as server:
+            server.login(user, password)
+            server.send_message(msg)
+    else:
+        with smtplib.SMTP(host, port, timeout=20) as server:
+            server.starttls()
+            server.login(user, password)
+            server.send_message(msg)
+    print(f"[EMAIL] sent to {to}: {subject}")
+    return True
+
+
 def send_confirmation_email(email, token):
     link = f"{BASE_URL}/confirm/{token}"
-    # Later we replace this print with SendGrid or Mailgun
-    print(f"\n[EMAIL to {email}] Confirm your subscription: {link}\n")
+    subject = "BreachAlert: please confirm your email"
+    body = (f"Hello,\n\nSomeone (hopefully you) asked BreachAlert to monitor {email} "
+            f"for data breaches.\nConfirm by opening this link:\n{link}\n\n"
+            "If this was not you, ignore this email and nothing will happen.")
+    try:
+        send_email(email, subject, body)
+    except Exception as e:
+        # Do not break the page if email fails; show the link in the terminal instead.
+        print(f"[EMAIL] could not send to {email}: {e}")
+        print(f"[EMAIL to {email}] Confirm your subscription: {link}")
+
 
 def send_alert_email(email, new_breaches):
     names = ", ".join(b["Name"] for b in new_breaches)
     subject = f"BreachAlert: {len(new_breaches)} new breach(es) found"
     body = f"Your email {email} appeared in: {names}.\nChange your password on those sites."
-    host = os.getenv("SMTP_HOST")
-    user = os.getenv("SMTP_USER")
-    password = os.getenv("SMTP_PASSWORD")
-    if not (host and user and password):
-        print(f"\n[EMAIL to {email}] {subject}\n{body}\n")
-        return
-    from email.message import EmailMessage
-    msg = EmailMessage()
-    msg["Subject"] = subject
-    msg["From"] = user
-    msg["To"] = email
-    msg.set_content(body)
-    with smtplib.SMTP_SSL(host, 465) as server:
-        server.login(user, password)
-        server.send_message(msg)
+    send_email(email, subject, body)
 
 
 def get_advice(breaches):
@@ -120,13 +128,64 @@ def get_advice(breaches):
         advice.append("Be careful with unexpected calls and texts, as they may be scams.")
     if "Email addresses" in leaked:
         advice.append("Watch for phishing emails and turn on two-factor authentication.")
+    if breaches and not advice:
+        advice.append("Change your password on the affected sites, use a unique password for each site, and turn on two-factor authentication.")
     return advice
 
 
+def fetch_breaches_xon(email):
+    """Free XposedOrNot API (no key needed). Returns real breach data."""
+    headers = {"user-agent": "BreachAlert"}
+    safe_email = quote(email, safe="")
+    try:
+        r = httpx.get(f"https://api.xposedornot.com/v1/check-email/{safe_email}",
+                      headers=headers, timeout=15)
+    except httpx.HTTPError:
+        raise HTTPException(status_code=503, detail="Breach service unreachable, try again later")
+
+    if r.status_code == 404:
+        return "xposedornot", []          # 404 = not found in any breach
+    if r.status_code == 429:
+        raise HTTPException(status_code=429, detail="Rate limited, try again later")
+    if r.status_code != 200:
+        raise HTTPException(status_code=502, detail="Breach service error")
+
+    names = []
+    for item in r.json().get("breaches") or []:
+        if isinstance(item, list):
+            names.extend(item)
+        else:
+            names.append(item)
+
+    # Second call: extra details (year, type of data). If it fails we still show the names.
+    details = {}
+    time.sleep(XON_DELAY_SECONDS)
+    try:
+        r2 = httpx.get(f"https://api.xposedornot.com/v1/breach-analytics?email={safe_email}",
+                       headers=headers, timeout=15)
+        if r2.status_code == 200:
+            exposed = r2.json().get("ExposedBreaches") or {}
+            for d in exposed.get("breaches_details") or []:
+                details[str(d.get("breach", "")).lower()] = d
+    except Exception:
+        pass
+
+    breaches = []
+    for name in names:
+        d = details.get(str(name).lower(), {})
+        classes = [c.strip() for c in str(d.get("xposed_data") or "").split(";") if c.strip()]
+        breaches.append({
+            "Name": name,
+            "BreachDate": str(d.get("xposed_date") or "Unknown"),
+            "DataClasses": classes,
+        })
+    return "xposedornot", breaches
+
+
 def fetch_breaches(email):
-    """Ask HIBP (or use sample data when there is no API key)."""
+    """Use HIBP if a paid key is set, otherwise the free XposedOrNot API."""
     if not HIBP_API_KEY:
-        return "sample data", SAMPLE_BREACHES
+        return fetch_breaches_xon(email)
 
     url = f"https://haveibeenpwned.com/api/v3/breachedaccount/{email}?truncateResponse=false"
     headers = {"hibp-api-key": HIBP_API_KEY, "user-agent": "BreachAlert"}
@@ -202,8 +261,8 @@ def scan_all():
             except Exception as e:
                 print(f"[ALERT] could not send email to {email}: {e}")
 
-        if HIBP_API_KEY and i < len(emails) - 1:
-            time.sleep(HIBP_DELAY_SECONDS)
+        if i < len(emails) - 1:
+            time.sleep(HIBP_DELAY_SECONDS if HIBP_API_KEY else XON_DELAY_SECONDS)
 
     print("[SCAN] Done\n")
     return len(emails)
@@ -225,7 +284,6 @@ def add_email(data: EmailIn):
     if "@" not in email:
         raise HTTPException(status_code=400, detail="Invalid email")
     token = secrets.token_urlsafe(24)
-    check_email_limit(email)
     with get_db() as conn:
         row = conn.execute(
             "SELECT verified FROM monitored_emails WHERE email = ?", (email,)
