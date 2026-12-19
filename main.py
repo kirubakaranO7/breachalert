@@ -67,8 +67,30 @@ class EmailIn(BaseModel):
     email: str
 
 
+def send_email_brevo(to, subject, body):
+    """Send through Brevo's HTTPS API (works on hosts that block SMTP ports)."""
+    api_key = os.getenv("BREVO_API_KEY")
+    sender = os.getenv("BREVO_SENDER")
+    payload = {
+        "sender": {"name": "BreachAlert", "email": sender},
+        "to": [{"email": to}],
+        "subject": subject,
+        "textContent": body,
+    }
+    r = httpx.post("https://api.brevo.com/v3/smtp/email", json=payload, timeout=20,
+                   headers={"api-key": api_key, "accept": "application/json",
+                            "content-type": "application/json"})
+    if r.status_code not in (200, 201):
+        raise RuntimeError(f"Brevo error {r.status_code}: {r.text[:200]}")
+
+
 def send_email(to, subject, body):
-    """Send a real email if SMTP settings exist; otherwise print it in the terminal."""
+    """Send a real email: Brevo API first, then SMTP, otherwise print in the terminal."""
+    if os.getenv("BREVO_API_KEY") and os.getenv("BREVO_SENDER"):
+        send_email_brevo(to, subject, body)
+        print(f"[EMAIL] sent to {to} via Brevo: {subject}")
+        return True
+
     host = os.getenv("SMTP_HOST")
     user = os.getenv("SMTP_USER")
     password = os.getenv("SMTP_PASSWORD")
