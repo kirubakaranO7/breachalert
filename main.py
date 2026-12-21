@@ -168,9 +168,12 @@ def fetch_breaches_xon(email):
     if r.status_code == 404:
         return "xposedornot", []          # 404 = not found in any breach
     if r.status_code == 429:
+        print(f"[XON] rate limited: {r.text[:300]}")
         raise HTTPException(status_code=429, detail="Rate limited, try again later")
     if r.status_code != 200:
-        raise HTTPException(status_code=502, detail="Breach service error")
+        print(f"[XON] unexpected status {r.status_code}: {r.text[:300]}")
+        raise HTTPException(status_code=502,
+                            detail=f"Breach service error (status {r.status_code})")
 
     names = []
     for item in r.json().get("breaches") or []:
