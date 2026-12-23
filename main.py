@@ -241,10 +241,62 @@ def fetch_breaches_xon(email):
     return "xposedornot", breaches
 
 
+LEAKCHECK_FIELD_NAMES = {
+    "email": "Email addresses", "password": "Passwords", "username": "Usernames",
+    "phone": "Phone numbers", "ip": "IP addresses", "dob": "Dates of birth",
+    "name": "Names", "first_name": "Names", "last_name": "Names",
+    "address": "Physical addresses", "zip": "Physical addresses",
+}
+
+
+def fetch_breaches_leakcheck(email):
+    """Backup source: LeakCheck public API (free, no key). Lists breach sources.
+    It reports the data types for the whole result, not for each breach."""
+    try:
+        r = httpx.get("https://leakcheck.io/api/public", params={"check": email},
+                      headers={"user-agent": "Mozilla/5.0 BreachAlert"}, timeout=15)
+    except httpx.HTTPError:
+        raise HTTPException(status_code=503, detail="Backup breach service unreachable")
+    if r.status_code == 429:
+        raise HTTPException(status_code=429, detail="Rate limited, try again later")
+    if r.status_code != 200:
+        print(f"[LEAKCHECK] unexpected status {r.status_code}: {r.text[:200]}")
+        raise HTTPException(status_code=502,
+                            detail=f"Backup breach service error (status {r.status_code})")
+    try:
+        data = r.json()
+    except ValueError:
+        raise HTTPException(status_code=502, detail="Backup breach service sent an invalid reply")
+
+    if not data.get("success", True):
+        if "not found" in str(data.get("error", "")).lower():
+            return "leakcheck", []
+        print(f"[LEAKCHECK] error reply: {str(data)[:200]}")
+        raise HTTPException(status_code=502, detail="Backup breach service error")
+
+    classes = []
+    for f in data.get("fields") or []:
+        label = LEAKCHECK_FIELD_NAMES.get(str(f).lower(), str(f).replace("_", " ").capitalize())
+        if label not in classes:
+            classes.append(label)
+    breaches = [{"Name": str(src.get("name") or "Unknown"),
+                 "BreachDate": str(src.get("date") or "Unknown"),
+                 "DataClasses": classes}
+                for src in (data.get("sources") or []) if isinstance(src, dict)]
+    return "leakcheck", breaches
+
+
 def fetch_breaches(email):
-    """Use HIBP if a paid key is set, otherwise the free XposedOrNot API."""
+    """HIBP if a paid key is set; otherwise XposedOrNot, with LeakCheck as a backup."""
     if not HIBP_API_KEY:
-        return fetch_breaches_xon(email)
+        try:
+            return fetch_breaches_xon(email)
+        except HTTPException as primary:
+            print(f"[SOURCE] XposedOrNot failed ({primary.detail}); trying LeakCheck")
+            try:
+                return fetch_breaches_leakcheck(email)
+            except HTTPException:
+                raise primary
 
     url = f"https://haveibeenpwned.com/api/v3/breachedaccount/{email}?truncateResponse=false"
     headers = {"hibp-api-key": HIBP_API_KEY, "user-agent": "BreachAlert"}

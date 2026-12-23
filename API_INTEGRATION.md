@@ -18,6 +18,16 @@ and how it stays within rate limits.
 - **Isolated logic:** `fetch_breaches_xon()` in `main.py` is the only code that
   talks to this API. It returns a list of `{Name, BreachDate, DataClasses}`.
 
+### Backup: LeakCheck public API (no key needed)
+
+If XposedOrNot refuses or fails (for example HTTP 403 from a cloud server address),
+`fetch_breaches()` automatically tries
+`GET https://leakcheck.io/api/public?check={email}`. It returns the breach sources
+with dates and one combined list of leaked field types (email, password, and so on).
+The app maps these to the same `{Name, BreachDate, DataClasses}` shape. Unlike the
+main source, the data types apply to the whole result, not to each breach. If the
+backup also fails, the original error is shown.
+
 ### Optional: Have I Been Pwned (key required)
 
 If the environment variable `HIBP_API_KEY` is set, `fetch_breaches()` uses

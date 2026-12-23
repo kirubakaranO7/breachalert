@@ -20,7 +20,7 @@ Built for the Persevex Cybersecurity internship (project: *BreachAlert*).
 
 | Requirement from the brief | Status |
 |---|---|
-| Breach data source (HIBP or similar) | XposedOrNot free API (no key needed). HIBP is supported automatically if `HIBP_API_KEY` is set |
+| Breach data source (HIBP or similar) | XposedOrNot free API (no key needed), with the free LeakCheck public API as a backup. HIBP is used automatically if `HIBP_API_KEY` is set |
 | Ad-hoc scan when an email is added | Runs right after the address is confirmed, and on demand with "Check breaches" |
 | Nightly scheduled scan | APScheduler job at 02:00 re-checks every verified email |
 | Caching to respect rate limits | 24-hour cache per email, plus a pause between lookups during scans |
@@ -110,14 +110,16 @@ environment variables (on Render: Environment settings).
 - **Ownership check:** monitoring and lookups only work for addresses confirmed
   through the emailed link, which prevents stalking.
 - **Secrets** (API keys, admin key) are only in environment variables.
-- **Third parties:** the email address is sent to the breach data source to be
-  checked, and to Brevo to send mail.
+- **Third parties:** the email address is sent to the breach data source (and to the
+  backup source if the first one fails) to be checked, and to Brevo to send mail.
 
 ## Known limitations
 
 - **Hosted breach lookup can be blocked.** The free data source may refuse requests
-  from Render's servers (HTTP 403). The app reports this clearly. Running locally,
-  or using a paid HIBP key, avoids it.
+  from Render's servers (HTTP 403). The app then tries a backup source (LeakCheck).
+  If both refuse, it reports this clearly. Running locally, or using a paid HIBP
+  key, avoids it. The backup source lists the breach names and dates, but reports
+  the leaked data types for the whole result, not for each breach.
 - **Free-tier hosting.** The Render free plan sleeps when idle, so the 02:00 job may
   not run, and the SQLite file is reset when the app restarts. A persistent
   database and an always-on instance would fix both.
