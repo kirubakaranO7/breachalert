@@ -68,6 +68,18 @@ def init_db():
 init_db()
 
 
+def purge_old_cache():
+    """Privacy: delete cached breach results older than the retention window."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=CACHE_HOURS)).isoformat()
+    with get_db() as conn:
+        cur = conn.execute("DELETE FROM scan_cache WHERE scanned_at < ?", (cutoff,))
+    if cur.rowcount:
+        print(f"[PRIVACY] Purged {cur.rowcount} expired cached result(s)")
+
+
+purge_old_cache()
+
+
 class EmailIn(BaseModel):
     email: str
 
@@ -325,6 +337,7 @@ def scheduled_scan():
 
 scheduler = BackgroundScheduler()
 scheduler.add_job(scheduled_scan, "cron", hour=2, minute=0)
+scheduler.add_job(purge_old_cache, "interval", hours=1)
 scheduler.start()
 
 
