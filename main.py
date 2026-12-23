@@ -29,6 +29,11 @@ MAIL_FROM = os.getenv("MAIL_FROM", SMTP_USER)
 HIBP_DELAY_SECONDS = 1.6  # pause between real API calls (rate limit)
 XON_DELAY_SECONDS = 1.2   # XposedOrNot free API allows about 1 request per second
 
+# Subscription tiers (PLAN env var): "free" = 1 email, manual scans only;
+# "family" = 5 emails, automated daily scans.
+PLAN = os.getenv("PLAN", "free").strip().lower()
+PLAN_LIMITS = {"free": 1, "family": 5}
+
 SAMPLE_BREACHES = [
     {"Name": "ExampleSite", "BreachDate": "2019-05-01",
      "DataClasses": ["Email addresses", "Passwords"]},
@@ -140,16 +145,22 @@ def send_alert_email(email, new_breaches):
 def get_advice(breaches):
     leaked = set()
     for b in breaches:
-        leaked.update(b["DataClasses"])
+        leaked.update(c.lower() for c in b["DataClasses"])
+
+    def has(*words):
+        return any(w in c for c in leaked for w in words)
+
     advice = []
-    if "Passwords" in leaked:
+    if has("password"):
         advice.append("Change the password on affected sites and use a password manager so every site has a unique password.")
-    if "Credit cards" in leaked:
+    if has("credit card", "payment", "bank", "financial"):
         advice.append("Contact your bank, watch your statements, and consider freezing your credit.")
-    if "Phone numbers" in leaked:
+    if has("phone number"):
         advice.append("Be careful with unexpected calls and texts, as they may be scams.")
-    if "Email addresses" in leaked:
+    if has("email address"):
         advice.append("Watch for phishing emails and turn on two-factor authentication.")
+    if has("government", "passport", "social security"):
+        advice.append("Watch for identity theft and consider placing a fraud alert on your records.")
     if breaches and not advice:
         advice.append("Change your password on the affected sites, use a unique password for each site, and turn on two-factor authentication.")
     return advice
@@ -157,7 +168,14 @@ def get_advice(breaches):
 
 def fetch_breaches_xon(email):
     """Free XposedOrNot API (no key needed). Returns real breach data."""
-    headers = {"user-agent": "BreachAlert"}
+    headers = {
+        "user-agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"),
+        "accept": "application/json, text/plain, */*",
+        "accept-language": "en-US,en;q=0.9",
+        "referer": "https://xposedornot.com/",
+        "origin": "https://xposedornot.com",
+    }
     safe_email = quote(email, safe="")
     try:
         r = httpx.get(f"https://api.xposedornot.com/v1/check-email/{safe_email}",
@@ -172,6 +190,10 @@ def fetch_breaches_xon(email):
         raise HTTPException(status_code=429, detail="Rate limited, try again later")
     if r.status_code != 200:
         print(f"[XON] unexpected status {r.status_code}: {r.text[:300]}")
+        if r.status_code == 403:
+            raise HTTPException(status_code=502, detail=(
+                "Breach data source blocked this server (status 403). "
+                "It works when the app is run locally."))
         raise HTTPException(status_code=502,
                             detail=f"Breach service error (status {r.status_code})")
 
@@ -293,8 +315,16 @@ def scan_all():
     return len(emails)
 
 
+def scheduled_scan():
+    """Nightly job. Automated scans are a Family-plan feature."""
+    if PLAN != "family":
+        print("[SCAN] Skipped: the Free plan has manual scans only.")
+        return
+    scan_all()
+
+
 scheduler = BackgroundScheduler()
-scheduler.add_job(scan_all, "cron", hour=2, minute=0)
+scheduler.add_job(scheduled_scan, "cron", hour=2, minute=0)
 scheduler.start()
 
 
@@ -315,6 +345,14 @@ def add_email(data: EmailIn):
         ).fetchone()
         if row and row["verified"]:
             return {"message": "Email already verified"}
+        if not row:
+            limit = PLAN_LIMITS.get(PLAN, 1)
+            count = conn.execute("SELECT COUNT(*) FROM monitored_emails").fetchone()[0]
+            if count >= limit:
+                msg = f"The {PLAN.capitalize()} plan allows {limit} email(s)."
+                if PLAN == "free":
+                    msg += " Upgrade to the Family plan to monitor up to 5."
+                raise HTTPException(status_code=403, detail=msg)
         if row:
             conn.execute("UPDATE monitored_emails SET token = ? WHERE email = ?",
                          (token, email))
@@ -330,9 +368,25 @@ def confirm(token: str):
     with get_db() as conn:
         cur = conn.execute(
             "UPDATE monitored_emails SET verified = 1 WHERE token = ?", (token,))
-    if cur.rowcount == 0:
+        row = conn.execute(
+            "SELECT email FROM monitored_emails WHERE token = ?", (token,)).fetchone()
+    if cur.rowcount == 0 or not row:
         raise HTTPException(status_code=404, detail="Invalid or expired link")
-    return {"message": "Email confirmed. Monitoring is now active."}
+
+    # Ad-hoc scan: check the address immediately after it is confirmed.
+    message = "Email confirmed. Monitoring is now active."
+    try:
+        result = lookup(row["email"], force=True)
+        message += f" First scan found {len(result['breaches'])} breach(es)."
+    except Exception:
+        message += " The first scan could not run right now; it will retry on the next scan."
+    return {"message": message}
+
+
+@app.get("/plan")
+def plan_info():
+    return {"plan": PLAN, "email_limit": PLAN_LIMITS.get(PLAN, 1),
+            "automated_daily_scans": PLAN == "family"}
 
 
 @app.get("/check/{email}")
